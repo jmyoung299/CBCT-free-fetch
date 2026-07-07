@@ -8,10 +8,9 @@ from pathlib import Path
 
 import requests
 
+from tools.http_util import SESSION
+
 CACHE_DIR = Path("cache")
-HEADERS = {
-    "User-Agent": "cbct-free-fetch/1.0 (CBCT data aggregator; research use)"
-}
 CHUNK_SIZE = 1024 * 1024  # 1 MB chunks
 MAX_FILE_MB = 500  # Skip files larger than 500 MB
 
@@ -63,7 +62,7 @@ def download_file(url: str, filename: str = "", subdirectory: str = "") -> dict:
         }
 
     try:
-        with requests.get(url, headers=HEADERS, stream=True, timeout=60) as resp:
+        with SESSION.get(url, stream=True, timeout=60) as resp:
             resp.raise_for_status()
 
             content_length = int(resp.headers.get("content-length", 0))
@@ -97,10 +96,22 @@ def download_file(url: str, filename: str = "", subdirectory: str = "") -> dict:
         return {"status": "error", "error": f"Disk write failed: {e}"}
 
     size_mb = bytes_written / 1e6
+    digest = sha256.hexdigest()
+
+    # Record in the manifest so the decoder app has provenance
+    from tools.manifest import record_entry
+    source_name = urllib.parse.urlparse(url).hostname or ""
+    record_entry(
+        local_path=str(target_path),
+        source_url=url,
+        source_name=source_name,
+        sha256=digest,
+    )
+
     return {
         "status": "success",
         "local_path": str(target_path),
         "size_mb": round(size_mb, 2),
-        "sha256": sha256.hexdigest()[:16],
+        "sha256": digest[:16],
         "extension": target_path.suffix.lower(),
     }

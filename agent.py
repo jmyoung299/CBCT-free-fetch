@@ -20,6 +20,8 @@ import anthropic
 from tools.cache_manager import get_cache_stats, list_cache, scan_cache_for_proprietary
 from tools.dicom_validate import validate_dicom_file
 from tools.download import download_file
+from tools.extract import extract_archive
+from tools.manifest import get_manifest_summary, record_entry
 from tools.search import search_tcia_datasets, search_zenodo_datasets
 
 # ---------------------------------------------------------------------------
@@ -45,11 +47,31 @@ def _dispatch(name: str, input_: dict) -> dict:
             subdirectory=input_.get("subdirectory", ""),
         )
     if name == "validate_dicom":
-        return validate_dicom_file(filepath=input_["filepath"])
+        result = validate_dicom_file(filepath=input_["filepath"])
+        # Persist validation outcome into the manifest for the decoder app
+        if result.get("status") == "success":
+            record_entry(
+                local_path=result.get("filepath", input_["filepath"]),
+                validation={
+                    "dicom_valid": result.get("dicom_valid"),
+                    "extension": result.get("extension"),
+                    "is_proprietary_suffix": result.get("is_proprietary_suffix"),
+                    "manufacturer": result.get("manufacturer", ""),
+                    "modality": result.get("modality", ""),
+                },
+            )
+        return result
+    if name == "extract_archive":
+        return extract_archive(
+            filepath=input_["filepath"],
+            delete_archive=input_.get("delete_archive", False),
+        )
     if name == "list_cache":
         return list_cache(subdirectory=input_.get("subdirectory", ""))
     if name == "scan_cache_for_proprietary":
         return scan_cache_for_proprietary()
+    if name == "get_manifest_summary":
+        return get_manifest_summary()
     return {"error": f"Unknown tool: {name}"}
 
 
@@ -175,6 +197,41 @@ TOOLS = [
             "type": "object",
             "properties": {},
         },
+    },
+    {
+        "name": "extract_archive",
+        "description": (
+            "Extract a downloaded .zip or .tar.gz archive inside the cache. "
+            "Keeps only imaging files (DICOM + proprietary volume formats), discards "
+            "everything else, and guards against path traversal. "
+            "Use after downloading archive files to expose the imaging data for validation."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "filepath": {
+                    "type": "string",
+                    "description": "Archive path relative to cache/ (e.g. 'zenodo/dataset.zip')",
+                },
+                "delete_archive": {
+                    "type": "boolean",
+                    "description": "Delete the archive after successful extraction (default false)",
+                },
+            },
+            "required": ["filepath"],
+        },
+    },
+    {
+        "name": "get_manifest_summary",
+        "description": (
+            "Summarise the persistent download manifest (cache/manifest.json): "
+            "entry counts by source and how many files have been validated. "
+            "The manifest is the contract with the downstream decoder app."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
         # Cache all tool definitions — render order is tools → system → messages
         "cache_control": {"type": "ephemeral"},
     },
@@ -215,8 +272,11 @@ SYSTEM_BLOCKS = [
             a. Search TCIA for CBCT collections first.
             b. Search Zenodo for nrrd, ima, and mhd files.
             c. Download small samples from each source (prefer files < 50 MB each).
-            d. Validate and report proprietary suffixes found.
-            e. Summarise what the decoder app cache now contains.
+            d. If a download is a .zip or .tar.gz, extract it with extract_archive
+               before validating — only imaging files are kept.
+            e. Validate files and report proprietary suffixes found.
+            f. Check get_manifest_summary to confirm provenance is recorded, then
+               summarise what the decoder app cache now contains.
 
             Be systematic. When search returns SeriesInstanceUIDs, construct
             TCIA download URLs: https://services.cancerimagingarchive.net/nbia-api/services/v1/getImage?SeriesInstanceUID=<uid>
@@ -229,7 +289,7 @@ SYSTEM_BLOCKS = [
 # Agent loop
 # ---------------------------------------------------------------------------
 
-def run_agent(goal: str = "") -> None:
+def run_agent(goal: str = "", model: str = "claude-opus-4-7", max_iterations: int = 40) -> None:
     """Run the CBCT fetching agent until the task is complete."""
     client = anthropic.Anthropic()
 
@@ -247,14 +307,13 @@ def run_agent(goal: str = "") -> None:
     print("=" * 70)
 
     iteration = 0
-    max_iterations = 40  # Safety cap
 
     while iteration < max_iterations:
         iteration += 1
         print(f"\n[iter {iteration}] Calling Claude...")
 
         with client.messages.stream(
-            model="claude-opus-4-7",
+            model=model,
             max_tokens=4096,
             thinking={"type": "adaptive"},
             system=SYSTEM_BLOCKS,
@@ -323,13 +382,36 @@ def run_agent(goal: str = "") -> None:
         print(f"\n[agent] Reached iteration limit ({max_iterations}).")
 
 
-if __name__ == "__main__":
-    goal = ""
-    if len(sys.argv) > 1 and sys.argv[1] == "--goal":
-        goal = " ".join(sys.argv[2:])
+def main() -> None:
+    import argparse
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
+    parser = argparse.ArgumentParser(
+        description="Autonomous CBCT/DICOM data-fetching agent."
+    )
+    parser.add_argument(
+        "--goal", default="",
+        help="Custom goal for the agent (default: build a multi-source proprietary-format cache)",
+    )
+    parser.add_argument(
+        "--model", default="claude-opus-4-7",
+        help="Claude model ID (default: claude-opus-4-7)",
+    )
+    parser.add_argument(
+        "--max-iterations", type=int, default=40,
+        help="Safety cap on agent loop iterations (default: 40)",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Print cache + manifest state and exit without calling Claude",
+    )
+    args = parser.parse_args()
+
+    if args.dry_run:
+        print(json.dumps(get_cache_stats(), indent=2))
+        print(json.dumps(get_manifest_summary(), indent=2))
+        return
+
+    if not os.environ.get("ANTHROPIC_API_KEY"):
         # Try loading from .env
         env_path = Path(".env")
         if env_path.exists():
@@ -341,4 +423,8 @@ if __name__ == "__main__":
             print("Error: ANTHROPIC_API_KEY not set. Copy .env.example to .env and fill it in.")
             sys.exit(1)
 
-    run_agent(goal)
+    run_agent(goal=args.goal, model=args.model, max_iterations=args.max_iterations)
+
+
+if __name__ == "__main__":
+    main()

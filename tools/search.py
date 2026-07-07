@@ -1,10 +1,6 @@
 """Search tools for finding free CBCT/DICOM datasets."""
 
-import requests
-
-HEADERS = {
-    "User-Agent": "cbct-free-fetch/1.0 (CBCT data aggregator; research use)"
-}
+from tools.http_util import SESSION
 
 TCIA_BASE = "https://services.cancerimagingarchive.net/nbia-api/services/v1"
 ZENODO_BASE = "https://zenodo.org/api"
@@ -16,9 +12,8 @@ def search_tcia_datasets(query: str, modality: str = "CT") -> dict:
     Uses the public NBIA REST API — no auth required for public collections.
     """
     try:
-        resp = requests.get(
+        resp = SESSION.get(
             f"{TCIA_BASE}/getCollectionValues",
-            headers=HEADERS,
             timeout=30,
         )
         resp.raise_for_status()
@@ -36,11 +31,10 @@ def search_tcia_datasets(query: str, modality: str = "CT") -> dict:
     for col in matching[:8]:
         col_name = col.get("Collection", "")
         try:
-            s_resp = requests.get(
+            s_resp = SESSION.get(
                 f"{TCIA_BASE}/getSeries",
                 params={"Collection": col_name, "Modality": modality},
-                headers=HEADERS,
-                timeout=30,
+                    timeout=30,
             )
             if s_resp.ok:
                 series = s_resp.json()
@@ -89,10 +83,9 @@ def search_zenodo_datasets(query: str, file_type: str = "") -> dict:
         params["q"] += f" {file_type}"
 
     try:
-        resp = requests.get(
+        resp = SESSION.get(
             f"{ZENODO_BASE}/records",
             params=params,
-            headers=HEADERS,
             timeout=30,
         )
         resp.raise_for_status()
@@ -124,9 +117,14 @@ def search_zenodo_datasets(query: str, file_type: str = "") -> dict:
             ][:5],
         })
 
+    # Zenodo returns hits.total as an int (legacy) or {"value": n} (ES7-style)
+    total = data.get("hits", {}).get("total", 0)
+    if isinstance(total, dict):
+        total = total.get("value", 0)
+
     return {
         "status": "success",
         "query": query,
-        "total_hits": data.get("hits", {}).get("total", {}).get("value", 0),
+        "total_hits": total,
         "records": records,
     }

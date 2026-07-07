@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+CACHE_DIR = Path("cache")
+
 # Known proprietary / non-standard DICOM extensions and their scanner origins
 PROPRIETARY_EXTENSIONS = {
     ".ima":  "Siemens (private DICOM variant)",
@@ -31,8 +33,8 @@ def validate_dicom_file(filepath: str) -> dict:
     """
     path = Path(filepath)
     if not path.is_absolute():
-        # Resolve relative to cache/
-        path = Path("cache") / filepath
+        # Resolve relative to the cache directory
+        path = CACHE_DIR / filepath
 
     if not path.exists():
         return {"status": "error", "error": f"File not found: {path}"}
